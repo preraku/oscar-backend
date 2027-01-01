@@ -4,11 +4,20 @@ import { cors } from "hono/cors";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { compare, hash } from "bcryptjs";
+import {
+  findLogged,
+  isFilm,
+  isYear,
+  MAX_FILMS_PER_CHECK,
+  memberExists,
+  parseLetterboxdName,
+} from "./letterboxd";
 
 interface KVUser {
   id: string;
   username: string;
   passwordHash: string;
+  letterboxd?: string;
 }
 
 export interface Env {
@@ -321,6 +330,120 @@ app.post("/api/v1/movies", async (c) => {
   parsedUserMovies[year] = Array.from(validatedMovies);
   await c.env.MOVIES.put(username, JSON.stringify(parsedUserMovies));
   return c.json({ ok: true, message: "Movies created" }, 201);
+});
+
+// Film ids by year, e.g. { "2026": [3, 7] }. Null if anything in it isn't a film.
+const parseFilmsByYear = (input: unknown): Record<string, number[]> | null => {
+  if (input === undefined) return {};
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  for (const [year, ids] of Object.entries(input)) {
+    if (!isYear(year) || !Array.isArray(ids)) return null;
+    if (!ids.every((id) => isFilm(year, id))) return null;
+  }
+  return input as Record<string, number[]>;
+};
+
+// Adds and removes films in any number of years at once, leaving the rest alone.
+// One write, because KV can drop changes when a key is written in quick succession.
+app.patch("/api/v1/movies", async (c) => {
+  const decodedToken = verifyAndDecodeToken(c);
+  if (!decodedToken.ok) {
+    return c.json({ ok: false, message: decodedToken.message }, 401);
+  }
+  const body = await parseBody(c);
+  const add = parseFilmsByYear(body?.add);
+  const remove = parseFilmsByYear(body?.remove);
+  if (!body || !add || !remove) {
+    return c.json({ ok: false, message: "Invalid movies" }, 400);
+  }
+  const username = decodedToken.decodedToken!.username;
+  const saved = JSON.parse((await c.env.MOVIES.get(username)) ?? "{}");
+  // A list instead of an object is the pre-release format, which GET also drops.
+  const movies: Record<string, number[]> = {
+    ...defaultMovies,
+    ...(Array.isArray(saved) ? {} : saved),
+  };
+  for (const year of Object.keys({ ...add, ...remove })) {
+    const films = new Set([...(movies[year] ?? []), ...(add[year] ?? [])]);
+    remove[year]?.forEach((id) => films.delete(id));
+    movies[year] = Array.from(films);
+  }
+  await c.env.MOVIES.put(username, JSON.stringify(movies));
+  return c.json({ ok: true, message: "Movies updated" });
+});
+
+app.get("/api/v1/letterboxd", async (c) => {
+  const decodedToken = verifyAndDecodeToken(c);
+  if (!decodedToken.ok) {
+    return c.json({ ok: false, message: decodedToken.message }, 401);
+  }
+  const userJson = await c.env.USERS.get(decodedToken.decodedToken!.username);
+  const user = userJson ? (JSON.parse(userJson) as KVUser) : null;
+  return c.json({ ok: true, username: user?.letterboxd ?? null });
+});
+
+// Checks that the member exists, then remembers the name for next time.
+app.put("/api/v1/letterboxd", async (c) => {
+  const decodedToken = verifyAndDecodeToken(c);
+  if (!decodedToken.ok) {
+    return c.json({ ok: false, message: decodedToken.message }, 401);
+  }
+  const body = await parseBody(c);
+  const name = parseLetterboxdName(body?.username);
+  if (!name) {
+    return c.json(
+      { ok: false, message: "That doesn’t look like a Letterboxd username." },
+      400
+    );
+  }
+  const username = decodedToken.decodedToken!.username;
+  const userJson = await c.env.USERS.get(username);
+  if (!userJson) {
+    return c.json({ ok: false, message: "User not found" }, 404);
+  }
+  const found = await memberExists(name);
+  if (found === null) {
+    return c.json(
+      { ok: false, message: "Letterboxd isn’t responding. Try again later." },
+      502
+    );
+  }
+  if (!found) {
+    return c.json(
+      { ok: false, message: `There’s no “${name}” on Letterboxd.` },
+      404
+    );
+  }
+  const user = JSON.parse(userJson) as KVUser;
+  if (user.letterboxd !== name) {
+    await c.env.USERS.put(
+      username,
+      JSON.stringify({ ...user, letterboxd: name })
+    );
+  }
+  return c.json({ ok: true, username: name });
+});
+
+// Says which of the given films a Letterboxd member has logged. Saves nothing.
+app.post("/api/v1/letterboxd/check", async (c) => {
+  const decodedToken = verifyAndDecodeToken(c);
+  if (!decodedToken.ok) {
+    return c.json({ ok: false, message: decodedToken.message }, 401);
+  }
+  const body = await parseBody(c);
+  const name = parseLetterboxdName(body?.username);
+  const { year, movies } = body ?? {};
+  if (
+    !name ||
+    typeof year !== "string" ||
+    !Array.isArray(movies) ||
+    movies.length > MAX_FILMS_PER_CHECK ||
+    !movies.every((id) => isFilm(year, id))
+  ) {
+    return c.json({ ok: false, message: "Invalid request" }, 400);
+  }
+  const result = await findLogged(name, year, [...new Set<number>(movies)]);
+  return c.json({ ok: true, ...result });
 });
 
 app.get("/", (c) => {
