@@ -326,7 +326,8 @@ app.post("/api/v1/movies", async (c) => {
   }
   // Get the user's movies and update them with the new movies.
   const userMovies = await c.env.MOVIES.get(username);
-  let parsedUserMovies = userMovies ? JSON.parse(userMovies) : defaultMovies;
+  // Parsed afresh each time: changing defaultMovies itself would change it for everyone.
+  const parsedUserMovies = JSON.parse(userMovies ?? stringifiedDefaultMovies);
   parsedUserMovies[year] = Array.from(validatedMovies);
   await c.env.MOVIES.put(username, JSON.stringify(parsedUserMovies));
   return c.json({ ok: true, message: "Movies created" }, 201);
