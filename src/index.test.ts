@@ -265,6 +265,18 @@ describe("adding and removing films", () => {
     expect(await films(call)).toEqual([[], [], [5]]);
   });
 
+  it("never gives one person's films to another who has no saved list", async () => {
+    const people = await Promise.all([signedIn(), signedIn(), signedIn()]);
+    for (const { env } of people) await env.MOVIES.delete("sam");
+    const [first, second, third] = people;
+    await first.call("POST", "/api/v1/movies", { year: "2026", movies: [5] });
+    await second.call("POST", "/api/v1/movies", { year: "2025", movies: [1] });
+    await third.call("PATCH", "/api/v1/movies", { add: { 2024: [2] } });
+    expect(await films(first.call)).toEqual([[], [], [5]]);
+    expect(await films(second.call)).toEqual([[], [1], []]);
+    expect(await films(third.call)).toEqual([[2], [], []]);
+  });
+
   it("rejects anything that isn't a film", async () => {
     const { call } = await signedIn();
     for (const body of [{ add: { 2026: [50] } }, { add: [1] }, { remove: { 1999: [] } }]) {
